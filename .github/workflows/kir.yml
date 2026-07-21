@@ -1,4 +1,4 @@
-name: TDesktop Automated Analysis Workflow (Keyless / Free Mode)
+name: TDesktop Automated Analysis Workflow (Keyless / Dynamic URL)
 
 on:
   workflow_dispatch:
@@ -50,12 +50,22 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install Telegram Desktop (tdesktop)
+      - name: Install Telegram Desktop (Dynamic Download Fix)
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force -Path "C:\tdesktop"
-          Write-Host "Downloading Telegram Desktop portable..."
-          Invoke-WebRequest -Uri "https://updates.tdesktop.com/twindows/tportable64.4.16.8.zip" -OutFile "C:\tdesktop\tdesktop.zip"
+          
+          Write-Host "Fetching latest Telegram Desktop release details from GitHub API..."
+          $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/telegramdesktop/tdesktop/releases/latest"
+          $Asset = $Release.assets | Where-Object { $_.name -like "tportable-x64*.zip" -or $_.name -like "tportable*.zip" } | Select-Object -First 1
+          
+          if (-not $Asset) {
+              Write-Error "Failed to locate portable ZIP in the latest GitHub release."
+              exit 1
+          }
+          
+          Write-Host "Downloading latest release asset: $($Asset.name)..."
+          Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile "C:\tdesktop\tdesktop.zip"
           Expand-Archive -Path "C:\tdesktop\tdesktop.zip" -DestinationPath "C:\tdesktop\"
           Get-ChildItem -Path "C:\tdesktop"
 
@@ -82,7 +92,7 @@ jobs:
         run: |
           npm install -g opencode-ai
 
-      - name: Configure OpenCode (Keyless / Free MCP Configuration)
+      - name: Configure OpenCode Settings
         shell: powershell
         run: |
           $ConfigDir = "$env:USERPROFILE\.config\opencode"
@@ -90,11 +100,10 @@ jobs:
               New-Item -ItemType Directory -Force -Path $ConfigDir
           }
           
-          # Detect if API key exists or proceed in free mode
           if ([string]::IsNullOrWhiteSpace($env:OPENCODE_API_KEY)) {
-              Write-Host "No OPENCODE_API_KEY secret found. Running in keyless / free tier mode."
+              Write-Host "No OPENCODE_API_KEY secret detected. Running in keyless / free tier mode."
           } else {
-              Write-Host "OPENCODE_API_KEY detected and loaded."
+              Write-Host "OPENCODE_API_KEY detected and set."
           }
 
           $mcpConfig = @{
@@ -111,20 +120,20 @@ jobs:
           }
           
           $mcpConfig | ConvertTo-Json -Depth 5 | Out-File -FilePath "$ConfigDir\opencode.json" -Encoding utf8
-          Write-Host "OpenCode settings written to $ConfigDir\opencode.json"
+          Write-Host "OpenCode config written to $ConfigDir\opencode.json"
 
       - name: Run Ghidra Headless Project Creation
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force -Path "C:\ghidra_project"
           $AnalyzeHeadless = "$env:GHIDRA_HOME\support\analyzeHeadless.bat"
-          $TargetBinary = "C:\tdesktop\Telegram.exe"
+          $TargetBinary = Get-ChildItem -Path "C:\tdesktop" -Recurse -Filter "Telegram.exe" | Select-Object -ExpandProperty FullName -First 1
           
-          if (Test-Path $TargetBinary) {
-              Write-Host "Importing target binary into Ghidra Headless..."
+          if ($TargetBinary -and (Test-Path $TargetBinary)) {
+              Write-Host "Importing target binary ($TargetBinary) into Ghidra Headless..."
               & $AnalyzeHeadless C:\ghidra_project TDesktopProj -import $TargetBinary -readOnly
           } else {
-              Write-Error "Telegram binary not found at $TargetBinary"
+              Write-Error "Telegram.exe binary not found under C:\tdesktop"
               exit 1
           }
 
@@ -146,12 +155,10 @@ jobs:
           $Prompt = @"
           ${{ inputs.analysis_prompt }}
           
-          Format the output strictly as markdown content to be saved into a file.
+          Format the output strictly as markdown content to be written into a file.
           "@
           
-          Write-Host "Executing OpenCode using model: $SelectedModel (Headless mode)"
-          
-          # Run OpenCode CLI using free/keyless model configuration
+          Write-Host "Executing OpenCode using model: $SelectedModel"
           opencode run --model "$SelectedModel" --prompt "$Prompt" > ANALYSIS_REPORT.md
 
       - name: Commit and Push Report
