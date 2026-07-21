@@ -1,0 +1,164 @@
+name: TDesktop Automated Analysis Workflow (Keyless / Free Mode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      analysis_prompt:
+        description: 'Analysis prompt for OpenCode'
+        required: true
+        default: 'Analyze Telegram Desktop (tdesktop) in two key aspects: 1) Core architecture and component breakdown, 2) Network and cryptographic implementation logic. Generate a detailed summary.'
+        type: string
+      model:
+        description: 'OpenCode Zen Model Selection (Free / No Key options)'
+        required: true
+        default: 'opencode/zen-free'
+        type: choice
+        options:
+          - 'opencode/zen-free'
+          - 'minimax-m2.5-free'
+          - 'qwen2.5-coder'
+          - 'opencode/deepseek-v3'
+
+jobs:
+  analyze-tdesktop:
+    runs-on: windows-latest
+    timeout-minutes: 360 # 6-hour execution window limit
+
+    permissions:
+      contents: write
+
+    env:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java JDK 21 (Required for Ghidra)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Telegram Desktop (tdesktop)
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\tdesktop"
+          Write-Host "Downloading Telegram Desktop portable..."
+          Invoke-WebRequest -Uri "https://updates.tdesktop.com/twindows/tportable64.4.16.8.zip" -OutFile "C:\tdesktop\tdesktop.zip"
+          Expand-Archive -Path "C:\tdesktop\tdesktop.zip" -DestinationPath "C:\tdesktop\"
+          Get-ChildItem -Path "C:\tdesktop"
+
+      - name: Download and Install Ghidra
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\ghidra"
+          Write-Host "Downloading Ghidra..."
+          Invoke-WebRequest -Uri "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.1.2_build/ghidra_11.1.2_PUBLIC_20240709.zip" -OutFile "C:\ghidra\ghidra.zip"
+          Expand-Archive -Path "C:\ghidra\ghidra.zip" -DestinationPath "C:\ghidra\"
+          
+          $GhidraFolder = Get-ChildItem -Path "C:\ghidra" | Where-Object { $_.PSIsContainer } | Select-Object -First 1
+          Write-Host "Ghidra Root Directory: $($GhidraFolder.FullName)"
+          echo "GHIDRA_HOME=$($GhidraFolder.FullName)" >> $env:GITHUB_ENV
+
+      - name: Install Frida & MCP Dependencies
+        shell: powershell
+        run: |
+          python -m pip install --upgrade pip
+          pip install frida frida-tools frida-mcp ghidra-mcp mcp
+
+      - name: Install OpenCode CLI
+        shell: powershell
+        run: |
+          npm install -g opencode-ai
+
+      - name: Configure OpenCode (Keyless / Free MCP Configuration)
+        shell: powershell
+        run: |
+          $ConfigDir = "$env:USERPROFILE\.config\opencode"
+          if (-not (Test-Path $ConfigDir)) {
+              New-Item -ItemType Directory -Force -Path $ConfigDir
+          }
+          
+          # Detect if API key exists or proceed in free mode
+          if ([string]::IsNullOrWhiteSpace($env:OPENCODE_API_KEY)) {
+              Write-Host "No OPENCODE_API_KEY secret found. Running in keyless / free tier mode."
+          } else {
+              Write-Host "OPENCODE_API_KEY detected and loaded."
+          }
+
+          $mcpConfig = @{
+              "mcpServers" = @{
+                  "ghidra" = @{
+                      "command" = "python"
+                      "args"    = @("-m", "ghidra_mcp", "--server", "http://127.0.0.1:8080")
+                  }
+                  "frida"  = @{
+                      "command" = "python"
+                      "args"    = @("-m", "frida_mcp")
+                  }
+              }
+          }
+          
+          $mcpConfig | ConvertTo-Json -Depth 5 | Out-File -FilePath "$ConfigDir\opencode.json" -Encoding utf8
+          Write-Host "OpenCode settings written to $ConfigDir\opencode.json"
+
+      - name: Run Ghidra Headless Project Creation
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\ghidra_project"
+          $AnalyzeHeadless = "$env:GHIDRA_HOME\support\analyzeHeadless.bat"
+          $TargetBinary = "C:\tdesktop\Telegram.exe"
+          
+          if (Test-Path $TargetBinary) {
+              Write-Host "Importing target binary into Ghidra Headless..."
+              & $AnalyzeHeadless C:\ghidra_project TDesktopProj -import $TargetBinary -readOnly
+          } else {
+              Write-Error "Telegram binary not found at $TargetBinary"
+              exit 1
+          }
+
+      - name: Launch MCP Background Services
+        shell: powershell
+        run: |
+          Write-Host "Starting Ghidra-MCP background service..."
+          Start-Process -FilePath "python" -ArgumentList "-m", "ghidra_mcp", "--headless" -NoNewWindow
+          
+          Write-Host "Starting Frida-MCP background service..."
+          Start-Process -FilePath "python" -ArgumentList "-m", "frida_mcp" -NoNewWindow
+          
+          Start-Sleep -Seconds 10
+
+      - name: Run OpenCode Headless Execution
+        shell: powershell
+        run: |
+          $SelectedModel = "${{ inputs.model }}"
+          $Prompt = @"
+          ${{ inputs.analysis_prompt }}
+          
+          Format the output strictly as markdown content to be saved into a file.
+          "@
+          
+          Write-Host "Executing OpenCode using model: $SelectedModel (Headless mode)"
+          
+          # Run OpenCode CLI using free/keyless model configuration
+          opencode run --model "$SelectedModel" --prompt "$Prompt" > ANALYSIS_REPORT.md
+
+      - name: Commit and Push Report
+        shell: powershell
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add ANALYSIS_REPORT.md
+          git commit -m "docs: update tdesktop analysis report [skip ci]"
+          git push
