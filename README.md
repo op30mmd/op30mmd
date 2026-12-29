@@ -1,1 +1,1 @@
-I've no career as of now.
+Hobbyist, C++ enthusiast. I'm always trying to learn new things.
